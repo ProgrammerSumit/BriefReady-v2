@@ -116,7 +116,10 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to generate brief.";
-    const status = message.includes("GEMINI_API_KEY") ? 503 : 500;
+    const status =
+      message.includes("GEMINI_API_KEY") || message.includes("GROQ_API_KEY")
+        ? 503
+        : 500;
 
     return NextResponse.json({ error: message }, { status });
   }

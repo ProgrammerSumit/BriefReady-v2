@@ -1,6 +1,8 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { findExactSubstring } from "@/lib/brief-utils";
 import {
+  callGroqJson,
+  getGroqModelName,
   getModelName,
   isRetryableModelError,
   parseModelJson,
@@ -72,97 +74,370 @@ function makeId(prefix: string, index: number): string {
   return `${prefix}-${index + 1}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-async function generateJsonWithModel<T>(
+const GOLDFISH_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    auditSummary: { type: "string" },
+    confirmedFacts: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          title: { type: "string" },
+          detail: { type: "string" },
+          quote: { type: "string" },
+        },
+        required: ["title", "detail", "quote"],
+      },
+    },
+    unclearPhrases: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          phrase: { type: "string" },
+          quote: { type: "string" },
+          ambiguity: { type: "string" },
+          clarificationNeeded: { type: "string" },
+        },
+        required: ["phrase", "quote", "ambiguity", "clarificationNeeded"],
+      },
+    },
+    missingDecisions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          topic: { type: "string" },
+          whyItMatters: { type: "string" },
+          suggestedOptions: { type: "string" },
+        },
+        required: ["topic", "whyItMatters", "suggestedOptions"],
+      },
+    },
+  },
+  required: [
+    "auditSummary",
+    "confirmedFacts",
+    "unclearPhrases",
+    "missingDecisions",
+  ],
+};
+
+const ELEPHANT_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    projectTitle: { type: "string" },
+    executiveSummary: { type: "string" },
+    confirmedRequirements: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          title: { type: "string" },
+          detail: { type: "string" },
+          quote: { type: "string" },
+        },
+        required: ["title", "detail", "quote"],
+      },
+    },
+    unclearWording: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          phrase: { type: "string" },
+          quote: { type: "string" },
+          ambiguity: { type: "string" },
+          clarificationNeeded: { type: "string" },
+        },
+        required: ["phrase", "quote", "ambiguity", "clarificationNeeded"],
+      },
+    },
+    missingDecisions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          topic: { type: "string" },
+          whyItMatters: { type: "string" },
+          suggestedOptions: { type: "string" },
+        },
+        required: ["topic", "whyItMatters", "suggestedOptions"],
+      },
+    },
+    deliverables: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          title: { type: "string" },
+          category: { type: "string" },
+          status: { type: "string", enum: ["confirmed", "tbd"] },
+          sourceQuote: { type: "string" },
+        },
+        required: ["title", "category", "status", "sourceQuote"],
+      },
+    },
+    clientQuestions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          question: { type: "string" },
+          priority: { type: "string", enum: ["high", "medium"] },
+          linkedTo: { type: "string" },
+          reason: { type: "string" },
+        },
+        required: ["question", "priority", "linkedTo", "reason"],
+      },
+    },
+    appliedPreferences: {
+      type: "array",
+      items: { type: "string" },
+    },
+  },
+  required: [
+    "projectTitle",
+    "executiveSummary",
+    "confirmedRequirements",
+    "unclearWording",
+    "missingDecisions",
+    "deliverables",
+    "clientQuestions",
+    "appliedPreferences",
+  ],
+};
+
+async function withProgressHeartbeat<T>(
+  agentId: string,
+  progressRef: { value: number },
+  detail: string,
+  onProgress: BriefProgressCallback | undefined,
+  task: () => Promise<T>
+): Promise<T> {
+  // Keep the NDJSON stream active while awaiting non-streamed provider calls.
+  const heartbeat = setInterval(() => {
+    if (progressRef.value < 82) {
+      progressRef.value = Math.min(82, progressRef.value + 6);
+      onProgress?.({
+        agentId,
+        status: "running",
+        progress: progressRef.value,
+        detail,
+      });
+    }
+  }, 1200);
+
+  try {
+    return await task();
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+async function callGeminiJsonStage<T>(
   ai: GoogleGenAI,
   model: string,
   params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">,
   stageLabel: string,
   agentId: string,
-  streamingDetail: string,
+  workingDetail: string,
+  progressRef: { value: number },
   onProgress?: BriefProgressCallback
-): Promise<{ data: T; modelUsed: string }> {
-  const maxAttempts = 2;
-  let lastError: unknown;
-  let highestProgress = 25;
+): Promise<T> {
+  const response = await withProgressHeartbeat(
+    agentId,
+    progressRef,
+    workingDetail,
+    onProgress,
+    () => ai.models.generateContent({ ...params, model })
+  );
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
+  const raw = response.text ?? "";
+  const finishReason = response.candidates?.[0]?.finishReason;
 
+  if (!raw.trim()) {
+    throw new Error(`${stageLabel} returned an empty response from ${model}.`);
+  }
+
+  if (finishReason === "MAX_TOKENS") {
+    throw new Error(
+      `${stageLabel} output from ${model} reached MAX_TOKENS before JSON completed.`
+    );
+  }
+
+  progressRef.value = Math.max(progressRef.value, 88);
+  onProgress?.({
+    agentId,
+    status: "running",
+    progress: progressRef.value,
+    detail: "Parsing structured output…",
+  });
+
+  return parseModelJson<T>(raw, stageLabel);
+}
+
+async function generateStructuredStage<T>(opts: {
+  ai: GoogleGenAI | null;
+  geminiModel: string;
+  groqApiKey: string;
+  groqModel: string;
+  preferGroq: boolean;
+  geminiParams: Omit<
+    Parameters<GoogleGenAI["models"]["generateContent"]>[0],
+    "model"
+  >;
+  groqParams: {
+    systemInstruction: string;
+    userPrompt: string;
+    temperature: number;
+    schemaName: string;
+    jsonSchema: Record<string, unknown>;
+  };
+  stageLabel: string;
+  agentId: string;
+  workingDetail: string;
+  onProgress?: BriefProgressCallback;
+}): Promise<{ data: T; modelUsed: string; usedGroq: boolean }> {
+  const {
+    ai,
+    geminiModel,
+    groqApiKey,
+    groqModel,
+    preferGroq,
+    geminiParams,
+    groqParams,
+    stageLabel,
+    agentId,
+    workingDetail,
+    onProgress,
+  } = opts;
+  const progressRef = { value: 25 };
+
+  if (ai && !preferGroq) {
+    const geminiMaxAttempts = groqApiKey ? 1 : 2;
+    let geminiError: unknown;
+
+    for (let attempt = 1; attempt <= geminiMaxAttempts; attempt++) {
+      try {
+        onProgress?.({
+          agentId,
+          status: "running",
+          progress: progressRef.value,
+          detail:
+            attempt === 1
+              ? `Connecting to ${geminiModel}…`
+              : `Retrying ${geminiModel}…`,
+        });
+
+        const data = await callGeminiJsonStage<T>(
+          ai,
+          geminiModel,
+          geminiParams,
+          stageLabel,
+          agentId,
+          workingDetail,
+          progressRef,
+          onProgress
+        );
+        return { data, modelUsed: geminiModel, usedGroq: false };
+      } catch (error) {
+        geminiError = error;
+        if (groqApiKey) break;
+        if (!isRetryableModelError(error) || attempt === geminiMaxAttempts) {
+          throw error;
+        }
+        onProgress?.({
+          agentId,
+          status: "running",
+          progress: progressRef.value,
+          detail: `${geminiModel} encountered a temporary error — retrying…`,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+
+    if (!groqApiKey) {
+      throw geminiError instanceof Error
+        ? geminiError
+        : new Error(`${stageLabel} failed.`);
+    }
+
+    onProgress?.({
+      agentId,
+      status: "running",
+      progress: progressRef.value,
+      detail: `${geminiModel} unavailable — switching to Groq (${groqModel})…`,
+    });
+  }
+
+  // Primary Groq path (when only GROQ_API_KEY is set) or fallback after Gemini failed.
+  const groqMaxAttempts = 2;
+  let groqError: unknown;
+
+  for (let attempt = 1; attempt <= groqMaxAttempts; attempt++) {
     try {
       onProgress?.({
         agentId,
         status: "running",
-        progress: highestProgress,
+        progress: progressRef.value,
         detail:
           attempt === 1
-            ? `Connecting to ${model}…`
-            : `Retrying ${model}…`,
+            ? `Connecting to Groq (${groqModel})…`
+            : `Retrying Groq (${groqModel})…`,
       });
 
-      // Keep the NDJSON stream active while awaiting the full non-streamed JSON response.
-      heartbeat = setInterval(() => {
-        if (highestProgress < 82) {
-          highestProgress = Math.min(82, highestProgress + 6);
-          onProgress?.({
-            agentId,
-            status: "running",
-            progress: highestProgress,
-            detail: streamingDetail,
-          });
-        }
-      }, 1200);
+      const data = await withProgressHeartbeat(
+        agentId,
+        progressRef,
+        workingDetail,
+        onProgress,
+        () =>
+          callGroqJson<T>({
+            apiKey: groqApiKey,
+            model: groqModel,
+            ...groqParams,
+            stageLabel,
+          })
+      );
 
-      const response = await ai.models.generateContent({ ...params, model });
-      clearInterval(heartbeat);
-      heartbeat = undefined;
-
-      const raw = response.text ?? "";
-      const finishReason = response.candidates?.[0]?.finishReason;
-
-      if (!raw.trim()) {
-        throw new Error(`${stageLabel} returned an empty response from ${model}.`);
-      }
-
-      if (finishReason === "MAX_TOKENS") {
-        throw new Error(
-          `${stageLabel} output from ${model} reached MAX_TOKENS before JSON completed.`
-        );
-      }
-
-      highestProgress = Math.max(highestProgress, 88);
+      progressRef.value = Math.max(progressRef.value, 88);
       onProgress?.({
         agentId,
         status: "running",
-        progress: highestProgress,
+        progress: progressRef.value,
         detail: "Parsing structured output…",
       });
 
       return {
-        data: parseModelJson<T>(raw, stageLabel),
-        modelUsed: model,
+        data,
+        modelUsed: ai
+          ? `${groqModel} (Groq fallback from ${geminiModel})`
+          : groqModel,
+        usedGroq: true,
       };
     } catch (error) {
-      if (heartbeat) {
-        clearInterval(heartbeat);
-      }
-      lastError = error;
-
-      if (!isRetryableModelError(error) || attempt === maxAttempts) {
+      groqError = error;
+      if (!isRetryableModelError(error) || attempt === groqMaxAttempts) {
         throw error;
       }
-
-      onProgress?.({
-        agentId,
-        status: "running",
-        progress: highestProgress,
-        detail: `${model} encountered a temporary error — retrying…`,
-      });
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
+  throw groqError instanceof Error
+    ? groqError
     : new Error(`${stageLabel} failed.`);
 }
 
@@ -196,10 +471,11 @@ export async function generateBriefWithAgents(
   clarificationRounds: ClarificationRound[] = [],
   onProgress?: BriefProgressCallback
 ): Promise<BriefDocument> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || "";
+  const groqApiKey = process.env.GROQ_API_KEY?.trim() || "";
+  if (!geminiApiKey && !groqApiKey) {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Add your Google AI Studio API key to .env.local and restart the dev server."
+      "No AI API key configured. Add GEMINI_API_KEY and/or GROQ_API_KEY to .env.local (or Vercel Environment Variables) and restart."
     );
   }
 
@@ -208,8 +484,10 @@ export async function generateBriefWithAgents(
     throw new Error("Please paste a project request before generating a brief.");
   }
 
-  const ai = new GoogleGenAI({ apiKey });
-  const model = getModelName();
+  const ai = geminiApiKey ? new GoogleGenAI({ apiKey: geminiApiKey }) : null;
+  const geminiModel = getModelName();
+  const groqModel = getGroqModelName();
+  let preferGroq = !ai;
   const formattedRounds = formatClarificationRounds(clarificationRounds);
   const currentRound = clarificationRounds.length + 1;
 
@@ -244,10 +522,13 @@ export async function generateBriefWithAgents(
   let goldfishModel: string;
 
   try {
-    const goldfishResult = await generateJsonWithModel<GoldfishAudit>(
+    const goldfishResult = await generateStructuredStage<GoldfishAudit>({
       ai,
-      model,
-      {
+      geminiModel,
+      groqApiKey,
+      groqModel,
+      preferGroq,
+      geminiParams: {
         contents: goldfishPrompt,
         config: {
           systemInstruction: GOLDFISH_SYSTEM_PROMPT,
@@ -309,14 +590,24 @@ export async function generateBriefWithAgents(
           },
         },
       },
-      "Goldfish audit",
-      "goldfish",
-      "Auditing facts, ambiguities & missing decisions…",
-      onProgress
-    );
+      groqParams: {
+        systemInstruction: GOLDFISH_SYSTEM_PROMPT,
+        userPrompt: goldfishPrompt,
+        temperature: 0.2,
+        schemaName: "goldfish_audit",
+        jsonSchema: GOLDFISH_JSON_SCHEMA,
+      },
+      stageLabel: "Goldfish audit",
+      agentId: "goldfish",
+      workingDetail: "Auditing facts, ambiguities & missing decisions…",
+      onProgress,
+    });
 
     goldfishAudit = goldfishResult.data;
     goldfishModel = goldfishResult.modelUsed;
+    if (goldfishResult.usedGroq) {
+      preferGroq = true;
+    }
 
     onProgress?.({
       agentId: "goldfish",
@@ -411,10 +702,13 @@ export async function generateBriefWithAgents(
   let elephantModel: string;
 
   try {
-    const elephantResult = await generateJsonWithModel<ElephantParsed>(
+    const elephantResult = await generateStructuredStage<ElephantParsed>({
       ai,
-      model,
-      {
+      geminiModel,
+      groqApiKey,
+      groqModel,
+      preferGroq,
+      geminiParams: {
         contents: elephantPrompt,
         config: {
           systemInstruction: ELEPHANT_SYSTEM_PROMPT,
@@ -511,11 +805,18 @@ export async function generateBriefWithAgents(
           },
         },
       },
-      "Elephant synthesizer",
-      "elephant",
-      "Synthesizing brief, deliverables & client questions…",
-      onProgress
-    );
+      groqParams: {
+        systemInstruction: ELEPHANT_SYSTEM_PROMPT,
+        userPrompt: elephantPrompt,
+        temperature: 0.25,
+        schemaName: "elephant_brief",
+        jsonSchema: ELEPHANT_JSON_SCHEMA,
+      },
+      stageLabel: "Elephant synthesizer",
+      agentId: "elephant",
+      workingDetail: "Synthesizing brief, deliverables & client questions…",
+      onProgress,
+    });
 
     parsed = elephantResult.data;
     elephantModel = elephantResult.modelUsed;

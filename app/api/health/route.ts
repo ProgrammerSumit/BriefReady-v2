@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
+import { getGroqModelName, getModelName } from "@/lib/gemini-json";
 
 export async function GET() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
+  const geminiKey = process.env.GEMINI_API_KEY?.trim() || "";
+  const groqKey = process.env.GROQ_API_KEY?.trim() || "";
+  const model = getModelName();
+  const groqModel = getGroqModelName();
 
   return NextResponse.json({
-    configured: apiKey.length > 0,
-    model,
+    configured: geminiKey.length > 0 || groqKey.length > 0,
+    model: geminiKey.length > 0 ? model : groqModel,
+    geminiConfigured: geminiKey.length > 0,
+    groqConfigured: groqKey.length > 0,
+    groqModel,
   });
 }
