@@ -10,7 +10,7 @@ import {
   parseModelJson,
 } from "../lib/gemini-json.ts";
 
-test("getModelName and getGroqModelName default to gemini-4-hydrogen and openai/gpt-oss-120b", () => {
+test("getModelName and getGroqModelName default to gemini-3.5-flash-lite and openai/gpt-oss-120b", () => {
   const prevModel = process.env.GEMINI_MODEL;
   const prevGroq = process.env.GROQ_MODEL;
   delete process.env.GEMINI_MODEL;
@@ -18,7 +18,7 @@ test("getModelName and getGroqModelName default to gemini-4-hydrogen and openai/
 
   try {
     assert.equal(getModelName(), DEFAULT_MODEL);
-    assert.equal(getModelName(), "gemini-4-hydrogen");
+    assert.equal(getModelName(), "gemini-3.5-flash-lite");
     assert.equal(getGroqModelName(), DEFAULT_GROQ_MODEL);
     assert.equal(getGroqModelName(), "openai/gpt-oss-120b");
   } finally {

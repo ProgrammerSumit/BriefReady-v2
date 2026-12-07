@@ -50,7 +50,7 @@ export default function BriefReadyPage() {
     checked: boolean;
     configured: boolean;
     model: string;
-  }>({ checked: false, configured: false, model: "gemini-4-hydrogen" });
+  }>({ checked: false, configured: false, model: "gemini-3.5-flash-lite" });
 
   const [briefCopied, setBriefCopied] = useState(false);
   const [questionsCopied, setQuestionsCopied] = useState(false);
@@ -176,7 +176,7 @@ export default function BriefReadyPage() {
           setApiHealth({
             checked: true,
             configured: Boolean(data.configured),
-            model: data.model || "gemini-4-hydrogen",
+            model: data.model || "gemini-3.5-flash-lite",
           });
         }
       })

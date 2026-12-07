@@ -17,7 +17,7 @@ Paste any messy project request and receive a grounded, editable draft brief—p
 2. Add your Google AI Studio API key to `.env.local`:
    ```env
    GEMINI_API_KEY=your_google_ai_studio_key_here
-   GEMINI_MODEL=gemini-4-hydrogen
+   GEMINI_MODEL=gemini-3.5-flash-lite
    ```
 3. Start the app:
    ```bash

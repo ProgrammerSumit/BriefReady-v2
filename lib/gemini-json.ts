@@ -1,4 +1,4 @@
-export const DEFAULT_MODEL = "gemini-4-hydrogen";
+export const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 export const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
 export const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
@@ -102,6 +102,7 @@ async function sendGroqChatRequest(
     body: JSON.stringify({
       model: req.model,
       temperature: req.temperature,
+      ...(req.model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
       messages: [
         { role: "system", content: systemContent },
         { role: "user", content: req.userPrompt },
