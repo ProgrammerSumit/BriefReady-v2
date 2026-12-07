@@ -8,6 +8,9 @@ import type {
   ElephantPreferences,
 } from "@/types/brief";
 
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 export type BriefStreamEvent =
   | { type: "progress"; update: AgentProgressUpdate }
   | { type: "complete"; brief: BriefDocument }

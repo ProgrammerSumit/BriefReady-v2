@@ -242,7 +242,14 @@ export default function BriefReadyPage() {
             const line = rawLine.trim();
             if (!line) continue;
 
-            const event = JSON.parse(line) as BriefStreamEvent;
+            let event: BriefStreamEvent;
+            try {
+              event = JSON.parse(line) as BriefStreamEvent;
+            } catch {
+              throw new Error(
+                "Received an incomplete response segment from the server. Please try again."
+              );
+            }
             if (event.type === "progress") {
               if (progressManager.updateAgent(event.update)) {
                 setProgressSnapshot(progressManager.getSnapshot());
@@ -259,7 +266,14 @@ export default function BriefReadyPage() {
 
       const trailing = buffer.trim();
       if (trailing) {
-        const event = JSON.parse(trailing) as BriefStreamEvent;
+        let event: BriefStreamEvent;
+        try {
+          event = JSON.parse(trailing) as BriefStreamEvent;
+        } catch {
+          throw new Error(
+            "Server response stream ended early with an incomplete JSON segment. Please try again."
+          );
+        }
         if (event.type === "progress") {
           if (progressManager.updateAgent(event.update)) {
             setProgressSnapshot(progressManager.getSnapshot());

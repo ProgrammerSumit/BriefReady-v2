@@ -1,5 +1,10 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { findExactSubstring } from "@/lib/brief-utils";
+import {
+  getModelName,
+  isRetryableModelError,
+  parseModelJson,
+} from "@/lib/gemini-json";
 import type { AgentProgressUpdate } from "@/lib/progress-manager";
 import type {
   BriefDocument,
@@ -67,71 +72,37 @@ function makeId(prefix: string, index: number): string {
   return `${prefix}-${index + 1}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function getModelName(): string {
-  return process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
-}
-
-function getFallbackModelName(): string {
-  return process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-3.5-flash-lite";
-}
-
-function isTransientCapacityError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    message.includes("503") ||
-    message.includes("UNAVAILABLE") ||
-    message.includes("high demand") ||
-    message.includes("429") ||
-    message.includes("RESOURCE_EXHAUSTED")
-  );
-}
-
-async function generateJsonWithFallback<T>(
+async function generateJsonWithModel<T>(
   ai: GoogleGenAI,
-  primaryModel: string,
+  model: string,
   params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">,
   stageLabel: string,
   agentId: string,
-  expectedChars: number,
   streamingDetail: string,
   onProgress?: BriefProgressCallback
 ): Promise<{ data: T; modelUsed: string }> {
-  const fallbackModel = getFallbackModelName();
-  const candidates =
-    primaryModel === fallbackModel
-      ? [primaryModel]
-      : [primaryModel, primaryModel, fallbackModel];
-
+  const maxAttempts = 2;
   let lastError: unknown;
   let highestProgress = 25;
 
-  for (let i = 0; i < candidates.length; i++) {
-    const model = candidates[i];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
     try {
       onProgress?.({
         agentId,
         status: "running",
         progress: highestProgress,
         detail:
-          i === 0
+          attempt === 1
             ? `Connecting to ${model}…`
-            : `Retrying with ${model}…`,
+            : `Retrying ${model}…`,
       });
 
-      const stream = await ai.models.generateContentStream({ ...params, model });
-      let raw = "";
-
-      for await (const chunk of stream) {
-        const piece = chunk.text ?? "";
-        if (!piece) continue;
-        raw += piece;
-
-        const nextEstimate = Math.min(
-          82,
-          30 + Math.round(52 * (1 - Math.exp(-raw.length / expectedChars)))
-        );
-        if (nextEstimate >= highestProgress + 2) {
-          highestProgress = nextEstimate;
+      // Keep the NDJSON stream active while awaiting the full non-streamed JSON response.
+      heartbeat = setInterval(() => {
+        if (highestProgress < 82) {
+          highestProgress = Math.min(82, highestProgress + 6);
           onProgress?.({
             agentId,
             status: "running",
@@ -139,10 +110,23 @@ async function generateJsonWithFallback<T>(
             detail: streamingDetail,
           });
         }
+      }, 1200);
+
+      const response = await ai.models.generateContent({ ...params, model });
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+
+      const raw = response.text ?? "";
+      const finishReason = response.candidates?.[0]?.finishReason;
+
+      if (!raw.trim()) {
+        throw new Error(`${stageLabel} returned an empty response from ${model}.`);
       }
 
-      if (!raw) {
-        throw new Error(`${stageLabel} returned an empty response from Gemini.`);
+      if (finishReason === "MAX_TOKENS") {
+        throw new Error(
+          `${stageLabel} output from ${model} reached MAX_TOKENS before JSON completed.`
+        );
       }
 
       highestProgress = Math.max(highestProgress, 88);
@@ -154,24 +138,26 @@ async function generateJsonWithFallback<T>(
       });
 
       return {
-        data: JSON.parse(raw) as T,
-        modelUsed:
-          model === primaryModel
-            ? model
-            : `${model} (fallback after ${primaryModel} demand spike)`,
+        data: parseModelJson<T>(raw, stageLabel),
+        modelUsed: model,
       };
     } catch (error) {
+      if (heartbeat) {
+        clearInterval(heartbeat);
+      }
       lastError = error;
-      if (!isTransientCapacityError(error) || i === candidates.length - 1) {
+
+      if (!isRetryableModelError(error) || attempt === maxAttempts) {
         throw error;
       }
+
       onProgress?.({
         agentId,
         status: "running",
         progress: highestProgress,
-        detail: "Model capacity busy — switching retry…",
+        detail: `${model} encountered a temporary error — retrying…`,
       });
-      await new Promise((resolve) => setTimeout(resolve, 750));
+      await new Promise((resolve) => setTimeout(resolve, 600));
     }
   }
 
@@ -258,7 +244,7 @@ export async function generateBriefWithAgents(
   let goldfishModel: string;
 
   try {
-    const goldfishResult = await generateJsonWithFallback<GoldfishAudit>(
+    const goldfishResult = await generateJsonWithModel<GoldfishAudit>(
       ai,
       model,
       {
@@ -325,7 +311,6 @@ export async function generateBriefWithAgents(
       },
       "Goldfish audit",
       "goldfish",
-      1400,
       "Auditing facts, ambiguities & missing decisions…",
       onProgress
     );
@@ -426,7 +411,7 @@ export async function generateBriefWithAgents(
   let elephantModel: string;
 
   try {
-    const elephantResult = await generateJsonWithFallback<ElephantParsed>(
+    const elephantResult = await generateJsonWithModel<ElephantParsed>(
       ai,
       model,
       {
@@ -528,7 +513,6 @@ export async function generateBriefWithAgents(
       },
       "Elephant synthesizer",
       "elephant",
-      2800,
       "Synthesizing brief, deliverables & client questions…",
       onProgress
     );
